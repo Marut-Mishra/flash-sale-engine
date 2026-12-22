@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 5s
+
+# The app runs on the host (mvn spring-boot:run); host.docker.internal reaches it from the container.
+scrape_configs:
+  - job_name: flash-sale
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:19080"]

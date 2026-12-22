@@ -34,4 +34,7 @@ public final class Dtos {
                     r.getStatus(), r.getExpiresAt(), r.getConfirmedAt());
         }
     }
+
+    public record InventoryStats(String sku, int total, int available, long held, long confirmed,
+                                 boolean oversold, boolean conserved) { }
 }

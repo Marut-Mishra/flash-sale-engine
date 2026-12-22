@@ -2,8 +2,8 @@
 
 Sell a fixed number of units to many buyers at once, **without ever overselling**. Java 21 / Spring Boot 3 / PostgreSQL.
 
-> Status: **slice 1 of 4**: reservation core, three stock-locking strategies, hold expiry, concurrency tests.
-> Next: Redis pre-check, k6 flash-sale benchmark, observability.
+> Status: **slice 3 of 4 done** (slice 2 was skipped for now): reservation core, three stock-locking
+> strategies, hold expiry, concurrency tests, and a k6 flash-sale benchmark with Prometheus/Grafana.
 
 ## The problem
 
@@ -52,6 +52,7 @@ Choose one with `STOCK_STRATEGY`, or per request with `?strategy=…` so a bench
 ```
 POST /api/v1/inventory                      {"sku","name","total"}
 GET  /api/v1/inventory/{sku}
+GET  /api/v1/inventory/{sku}/stats          available / held / confirmed, plus oversold and conserved flags
 POST /api/v1/reservations[?strategy=…]      {"sku","userId","quantity"}   + optional Idempotency-Key header
        201 held · 200 idempotent replay · 409 SOLD_OUT / ALREADY_RESERVED · 503 CONTENTION (Retry-After: 1)
 GET  /api/v1/reservations/{id}
@@ -72,6 +73,21 @@ curl -X POST localhost:19080/api/v1/reservations -H 'Content-Type: application/j
   -H 'Idempotency-Key: checkout-42' -d '{"sku":"SNEAKER-01","userId":"alice","quantity":1}'
 ```
 
+## Benchmark
+
+`docker compose up -d` also starts **Prometheus** (`:9091`) and **Grafana** (`:3001`, no login), with a provisioned
+*Flash-Sale Reservation Engine* dashboard: outcomes and p95/p99 latency per strategy, optimistic-conflict rate, and
+DB connections waiting.
+
+```powershell
+mvn spring-boot:run                                              # terminal 1
+powershell -ExecutionPolicy Bypass -File loadtest\run-all.ps1    # terminal 2: all three strategies
+```
+
+Each run creates its own SKU, so 20,000 buyers (200 at a time) race for 1,000 units. Afterwards the script reads the
+database's own numbers and **fails the run if anything was oversold or stock isn't conserved**. It then prints one
+comparison table across the three strategies. Results go in [`loadtest/RESULTS.md`](loadtest/RESULTS.md).
+
 ## Tests
 
 `mvn test` (needs Docker; uses Testcontainers):
@@ -88,5 +104,5 @@ curl -X POST localhost:19080/api/v1/reservations -H 'Content-Type: application/j
 
 - [x] **Slice 1**: reservation core, 3 locking strategies, idempotency, per-user limit, expiry, concurrency tests
 - [ ] **Slice 2**: Redis pre-check (reject sold-out buyers without touching Postgres), with a reconciliation job
-- [ ] **Slice 3**: k6 flash-sale benchmark comparing strategies; Prometheus/Grafana; results in `loadtest/RESULTS.md`
+- [x] **Slice 3**: k6 flash-sale benchmark comparing strategies, with an oversell check from the DB; Prometheus/Grafana dashboard
 - [ ] **Slice 4**: payment saga (hold → pay → confirm, with a compensating cancel) and an outbox for order events

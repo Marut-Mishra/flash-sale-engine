@@ -8,6 +8,7 @@
 // Env vars (defaults in brackets):
 //   BASE_URL [http://host.docker.internal:19080]  STRATEGY [ATOMIC|PESSIMISTIC|OPTIMISTIC]
 //   STOCK [1000]  BUYERS [20000]  VUS [200]  CONFIRM_RATE [0.0: share of winners who also pay]
+//   GATE [true: Redis stock pre-check on; false: Postgres only, as in slice 1]
 //   OUT [unset: path for a JSON summary, e.g. /scripts/results/ATOMIC.json]
 
 import http from 'k6/http';
@@ -20,6 +21,7 @@ const STOCK = parseInt(__ENV.STOCK || '1000');
 const BUYERS = parseInt(__ENV.BUYERS || '20000');
 const VUS = parseInt(__ENV.VUS || '200');
 const CONFIRM_RATE = parseFloat(__ENV.CONFIRM_RATE || '0');
+const GATE = (__ENV.GATE || 'true').toLowerCase() === 'true';
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 // 409 and 503 are normal answers in a flash sale, not failures.
@@ -47,17 +49,17 @@ export const options = {
 };
 
 export function setup() {
-  const sku = `BENCH-${STRATEGY}-${Date.now()}`;
+  const sku = `BENCH-${STRATEGY}-${GATE ? 'GATE' : 'DB'}-${Date.now()}`;
   const res = http.post(`${BASE}/api/v1/inventory`,
       JSON.stringify({ sku, name: 'Benchmark sneaker', total: STOCK }), { headers: JSON_HEADERS });
   if (res.status !== 201) throw new Error(`Could not create ${sku}: ${res.status} ${res.body}`);
-  console.log(`Sale ${sku}: ${BUYERS} buyers, ${VUS} at a time, ${STOCK} units, strategy ${STRATEGY}`);
+  console.log(`Sale ${sku}: ${BUYERS} buyers, ${VUS} at a time, ${STOCK} units, strategy ${STRATEGY}, Redis gate ${GATE ? 'ON' : 'OFF'}`);
   return { sku, start: Date.now() };
 }
 
 export default function (data) {
   const userId = `u-${__VU}-${__ITER}`;
-  const res = http.post(`${BASE}/api/v1/reservations?strategy=${STRATEGY}`,
+  const res = http.post(`${BASE}/api/v1/reservations?strategy=${STRATEGY}&gate=${GATE}`,
       JSON.stringify({ sku: data.sku, userId, quantity: 1 }),
       { headers: JSON_HEADERS, tags: { name: 'hold' } });
   holdLatency.add(res.timings.duration);
@@ -93,7 +95,7 @@ export function handleSummary(data) {
   const count = (name) => (m[name] ? m[name].values.count : 0);
   const trend = (name, stat) => (m[name] ? Math.round(m[name].values[stat]) : null);
   const result = {
-    strategy: STRATEGY, stock: STOCK, buyers: BUYERS, vus: VUS,
+    strategy: STRATEGY, gate: GATE, stock: STOCK, buyers: BUYERS, vus: VUS,
     held: count('outcome_held'), soldOut: count('outcome_sold_out'),
     alreadyReserved: count('outcome_already_reserved'), contention: count('outcome_contention'),
     unexpected: count('outcome_unexpected'),
@@ -105,7 +107,7 @@ export function handleSummary(data) {
     passed: Object.values(data.metrics).every((x) => !x.thresholds ||
         Object.values(x.thresholds).every((t) => t.ok)),
   };
-  const line = `\n${STRATEGY}: held=${result.held} soldOut=${result.soldOut} contention=${result.contention} ` +
+  const line = `\n${STRATEGY} (gate ${GATE ? 'on' : 'off'}): held=${result.held} soldOut=${result.soldOut} contention=${result.contention} ` +
       `unexpected=${result.unexpected} | ${result.requestsPerSecond} req/s | hold p50/p95/p99 = ` +
       `${result.holdMs.p50}/${result.holdMs.p95}/${result.holdMs.p99} ms | sold out after ` +
       `${result.soldOutAfterMs} ms | ${result.passed ? 'PASSED' : 'FAILED'}\n`;

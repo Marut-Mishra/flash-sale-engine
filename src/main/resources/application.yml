@@ -7,6 +7,11 @@ spring:
     password: ${DB_PASSWORD:flashsale}
     hikari:
       maximum-pool-size: ${DB_POOL:20}   # pessimistic locking holds a connection per waiting buyer
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6380}
+      timeout: 200ms                     # fail open fast if Redis is down; Postgres still decides
   jpa:
     hibernate:
       ddl-auto: validate                 # schema is owned by Flyway
@@ -19,6 +24,8 @@ flashsale:
   strategy: ${STOCK_STRATEGY:ATOMIC}     # ATOMIC | PESSIMISTIC | OPTIMISTIC
   hold-duration: ${HOLD_DURATION:5m}     # how long a buyer has to pay
   optimistic-max-attempts: 10
+  redis-gate: ${REDIS_GATE:true}         # pre-check stock in Redis before touching Postgres
+  gate-reconcile-interval-ms: 5000       # re-sync Redis counters from Postgres
   expiry:
     enabled: true
     poll-interval-ms: 1000

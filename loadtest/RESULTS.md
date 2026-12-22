@@ -23,6 +23,14 @@ Command: `powershell -ExecutionPolicy Bypass -File loadtest\run-all.ps1 -Buyers 
 | 1 | 20,000 / 200 / 1,000 | PESSIMISTIC | 1000 | 19000 | 0 | 142 | 1344 / 2112 / 3074 | 13564 | 0 |
 | 1 | 20,000 / 200 / 1,000 | OPTIMISTIC | 1000 | 18842 | 150 | 331 | 96 / 1296 / 6031 | 20399 | 0 (8 client TCP connect timeouts) |
 
+## Redis gate: before / after
+
+Command: `powershell -ExecutionPolicy Bypass -File loadtest\run-all.ps1 -Compare` (ATOMIC, 20,000 buyers, 200 concurrent, 1,000 units)
+
+| # | Gate | Held | Sold-out | Req/s | Hold p50 / p95 / p99 (ms) | Sold out after (ms) | Oversold |
+|---|---|---|---|---|---|---|---|
+| 2 | off (Postgres only) | | | | | | |
+| 2 | on (Redis pre-check) | | | | | | |
 ## Observations
 
 - **No oversell in any run.** The DB ground truth after each run showed `oversold: false, conserved: true` (60,000 buyers in total).

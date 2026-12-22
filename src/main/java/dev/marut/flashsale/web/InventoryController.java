@@ -1,5 +1,6 @@
 package dev.marut.flashsale.web;
 
+import dev.marut.flashsale.gate.StockGate;
 import dev.marut.flashsale.inventory.Inventory;
 import dev.marut.flashsale.inventory.InventoryRepository;
 import dev.marut.flashsale.reservation.NotFoundException;
@@ -17,8 +18,10 @@ public class InventoryController {
 
     private final InventoryRepository inventory;
     private final ReservationRepository reservations;
+    private final StockGate gate;
 
-    public InventoryController(InventoryRepository inventory, ReservationRepository reservations) {
+    public InventoryController(InventoryRepository inventory, ReservationRepository reservations, StockGate gate) {
+        this.gate = gate;
         this.inventory = inventory;
         this.reservations = reservations;
     }
@@ -27,7 +30,9 @@ public class InventoryController {
     @ResponseStatus(HttpStatus.CREATED)
     public Dtos.InventoryView create(@Valid @RequestBody Dtos.CreateInventory req) {
         if (inventory.existsById(req.sku())) throw new IllegalStateException("SKU already exists: " + req.sku());
-        return Dtos.InventoryView.of(inventory.save(Inventory.create(req.sku(), req.name(), req.total())));
+        Inventory saved = inventory.save(Inventory.create(req.sku(), req.name(), req.total()));
+        gate.set(saved.getSku(), saved.getAvailable());   // warm the Redis counter before the sale opens
+        return Dtos.InventoryView.of(saved);
     }
 
     @GetMapping("/{sku}")

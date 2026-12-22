@@ -1,6 +1,7 @@
 package dev.marut.flashsale.web;
 
 import dev.marut.flashsale.reservation.HoldResult;
+import dev.marut.flashsale.reservation.ReservationProperties;
 import dev.marut.flashsale.reservation.ReservationService;
 import dev.marut.flashsale.strategy.StrategyType;
 import jakarta.validation.Valid;
@@ -17,22 +18,25 @@ import java.util.UUID;
 public class ReservationController {
 
     private final ReservationService service;
+    private final ReservationProperties props;
 
-    public ReservationController(ReservationService service) {
+    public ReservationController(ReservationService service, ReservationProperties props) {
         this.service = service;
+        this.props = props;
     }
 
     /**
      * 201 held · 200 idempotent replay · 409 SOLD_OUT / ALREADY_RESERVED · 503 CONTENTION (retry).
-     * `strategy` overrides the configured one, so a load test can compare strategies on one deployment.
+     * `strategy` and `gate` override the configuration, so a load test can compare them on one deployment.
      */
     @PostMapping
     public ResponseEntity<?> hold(@Valid @RequestBody Dtos.CreateHold req,
                                   @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
-                                  @RequestParam(required = false) StrategyType strategy) {
-        HoldResult r = strategy == null
-                ? service.hold(req.sku(), req.userId(), req.quantity(), idempotencyKey)
-                : service.hold(req.sku(), req.userId(), req.quantity(), idempotencyKey, strategy);
+                                  @RequestParam(required = false) StrategyType strategy,
+                                  @RequestParam(required = false) Boolean gate) {
+        StrategyType type = strategy != null ? strategy : props.strategy();
+        boolean useGate = gate != null ? gate : props.redisGate();
+        HoldResult r = service.hold(req.sku(), req.userId(), req.quantity(), idempotencyKey, type, useGate);
         return switch (r.outcome()) {
             case HELD -> {
                 var body = Dtos.ReservationView.of(r.reservation());

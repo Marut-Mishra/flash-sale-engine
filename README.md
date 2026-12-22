@@ -2,8 +2,8 @@
 
 Sell a fixed number of units to many buyers at once, **without ever overselling**. Java 21 / Spring Boot 3 / PostgreSQL.
 
-> Status: **slice 3 of 4 done** (slice 2 was skipped for now): reservation core, three stock-locking
-> strategies, hold expiry, concurrency tests, and a k6 flash-sale benchmark with Prometheus/Grafana.
+> Status: **slices 1–3 done**: reservation core, three stock-locking strategies, hold expiry, a Redis stock gate,
+> and a k6 flash-sale benchmark with Prometheus/Grafana. Next: payment saga.
 
 ## The problem
 
@@ -35,6 +35,30 @@ This project is about the ways to make that impossible, and what each one costs.
 
 Choose one with `STOCK_STRATEGY`, or per request with `?strategy=…` so a benchmark can compare them on one deployment.
 
+## Redis stock gate
+
+In a flash sale almost every request is a "sold out" answer: in the slice-1 benchmark, 19,000 of 20,000 requests were.
+Without a gate, each of those still costs two Postgres queries and a pooled connection.
+
+```
+ buyer ─▶ Redis Lua: GET stock:{sku}; if < qty → SOLD OUT (no DB)   ◀─ most traffic ends here
+                     else DECRBY
+                │
+                ▼
+          Postgres (strategy + reservation insert) ── refuses? ──▶ INCRBY back to Redis
+```
+
+**Postgres stays the source of truth; Redis is only an admission filter.**
+
+| Failure | Effect | Why it's safe |
+|---|---|---|
+| Counter too **high** | Extra buyers reach Postgres | Postgres rejects them, so never an oversell |
+| Counter too **low** (lost release, race) | Temporary undersell | A reconciler copies `available` from Postgres every 5 s |
+| Redis **down** or key missing | Fail open: every request goes to Postgres | Same behaviour as slice 1, just slower (200 ms Redis timeout) |
+| Hold cancelled or expired | Units return to Redis **after** the DB commit | `TransactionSynchronization.afterCommit`, so Redis never runs ahead of Postgres |
+
+Switch it per request with `?gate=false`, or globally with `REDIS_GATE=false`.
+
 ## Correctness, layer by layer
 
 | Guarantee | Enforced by |
@@ -53,7 +77,7 @@ Choose one with `STOCK_STRATEGY`, or per request with `?strategy=…` so a bench
 POST /api/v1/inventory                      {"sku","name","total"}
 GET  /api/v1/inventory/{sku}
 GET  /api/v1/inventory/{sku}/stats          available / held / confirmed, plus oversold and conserved flags
-POST /api/v1/reservations[?strategy=…]      {"sku","userId","quantity"}   + optional Idempotency-Key header
+POST /api/v1/reservations[?strategy=…&gate=…] {"sku","userId","quantity"}   + optional Idempotency-Key header
        201 held · 200 idempotent replay · 409 SOLD_OUT / ALREADY_RESERVED · 503 CONTENTION (Retry-After: 1)
 GET  /api/v1/reservations/{id}
 POST /api/v1/reservations/{id}/confirm      409 if expired or not HELD
@@ -81,7 +105,8 @@ DB connections waiting.
 
 ```powershell
 mvn spring-boot:run                                              # terminal 1
-powershell -ExecutionPolicy Bypass -File loadtest\run-all.ps1    # terminal 2: all three strategies
+powershell -ExecutionPolicy Bypass -File loadtest\run-all.ps1              # all three strategies, gate on
+powershell -ExecutionPolicy Bypass -File loadtest\run-all.ps1 -Compare     # ATOMIC with the gate off vs on
 ```
 
 Each run creates its own SKU, so 20,000 buyers (200 at a time) race for 1,000 units. Afterwards the script reads the
@@ -99,10 +124,13 @@ comparison table across the three strategies. Results go in [`loadtest/RESULTS.m
 - Confirm inside the window; double confirm rejected; confirm after expiry rejected.
 - Cancel returns stock immediately.
 - **Expiry racing 200 new buyers:** stock is still conserved.
+- **Gate:** with 10 units and 100 buyers, exactly 90 are rejected by Redis without reaching Postgres; the Redis counter equals
+  Postgres `available` after every concurrency test; units return to Redis when Postgres refuses a buyer, on cancel and
+  on expiry; a missing counter fails open; the reconciler heals drift; the gate can be bypassed per request.
 
 ## Roadmap
 
 - [x] **Slice 1**: reservation core, 3 locking strategies, idempotency, per-user limit, expiry, concurrency tests
-- [ ] **Slice 2**: Redis pre-check (reject sold-out buyers without touching Postgres), with a reconciliation job
+- [x] **Slice 2**: Redis stock gate (Lua check-and-decrement), fail-open, release on refusal/cancel/expiry, reconciler
 - [x] **Slice 3**: k6 flash-sale benchmark comparing strategies, with an oversell check from the DB; Prometheus/Grafana dashboard
 - [ ] **Slice 4**: payment saga (hold → pay → confirm, with a compensating cancel) and an outbox for order events

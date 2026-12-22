@@ -1,5 +1,6 @@
 package dev.marut.flashsale.reservation;
 
+import dev.marut.flashsale.gate.StockGate;
 import dev.marut.flashsale.inventory.InventoryRepository;
 import dev.marut.flashsale.strategy.StockStrategy;
 import dev.marut.flashsale.strategy.StrategyType;
@@ -27,10 +28,12 @@ public class ReservationService {
     private final TransactionTemplate tx;
     private final ReservationProperties props;
     private final MeterRegistry metrics;
+    private final StockGate gate;
 
     public ReservationService(List<StockStrategy> strategyBeans, ReservationRepository reservations,
                               InventoryRepository inventory, TransactionTemplate tx,
-                              ReservationProperties props, MeterRegistry metrics) {
+                              ReservationProperties props, MeterRegistry metrics, StockGate gate) {
+        this.gate = gate;
         strategyBeans.forEach(s -> strategies.put(s.type(), s));
         this.reservations = reservations;
         this.inventory = inventory;
@@ -48,6 +51,32 @@ public class ReservationService {
      * The OPTIMISTIC strategy retries the whole transaction on a version conflict, with jitter.
      */
     public HoldResult hold(String sku, String userId, int quantity, String idempotencyKey, StrategyType type) {
+        return hold(sku, userId, quantity, idempotencyKey, type, props.redisGate());
+    }
+
+    /**
+     * With the gate on, Redis answers most sold-out buyers without touching Postgres. If Redis let a
+     * buyer through but Postgres did not take the stock (sold out, duplicate, replay, contention, error),
+     * the unit goes back to the Redis counter so later buyers aren't turned away wrongly.
+     */
+    public HoldResult hold(String sku, String userId, int quantity, String idempotencyKey,
+                           StrategyType type, boolean useGate) {
+        StockGate.Decision decision = useGate ? gate.tryTake(sku, quantity) : StockGate.Decision.UNGATED;
+        if (decision == StockGate.Decision.REJECTED) {
+            metrics.counter("flashsale.holds", "strategy", type.name(), "outcome", "sold_out_gated").increment();
+            return HoldResult.soldOut();
+        }
+        HoldResult result = null;
+        try {
+            result = holdInDatabase(sku, userId, quantity, idempotencyKey, type);
+            return result;
+        } finally {
+            boolean dbTookStock = result != null && result.outcome() == HoldResult.Outcome.HELD && !result.replayed();
+            if (decision == StockGate.Decision.RESERVED && !dbTookStock) gate.release(sku, quantity);
+        }
+    }
+
+    private HoldResult holdInDatabase(String sku, String userId, int quantity, String idempotencyKey, StrategyType type) {
         StockStrategy strategy = strategies.get(type);
         int maxAttempts = type == StrategyType.OPTIMISTIC ? props.optimisticMaxAttempts() : 1;
         Timer.Sample sample = Timer.start(metrics);
@@ -124,6 +153,7 @@ public class ReservationService {
                     .orElseThrow(() -> new NotFoundException("Unknown reservation: " + id));
             r.cancel(Instant.now());
             inventory.restore(r.getSku(), r.getQuantity());
+            gate.releaseAfterCommit(r.getSku(), r.getQuantity());
             metrics.counter("flashsale.cancelled").increment();
             return r;
         });

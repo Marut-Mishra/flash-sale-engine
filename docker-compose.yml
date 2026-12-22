@@ -15,6 +15,12 @@ services:
     volumes:
       - flashsale-pgdata:/var/lib/postgresql/data
 
+  # Port 6380 so it doesn't clash with any other local Redis. Holds only a cache of stock counters.
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+
   # Ports 9091 / 3001 so they don't clash with the job scheduler's Prometheus (9090) and Grafana (3000).
   prometheus:
     image: prom/prometheus:v2.54.1

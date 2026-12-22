@@ -1,5 +1,7 @@
 package dev.marut.flashsale;
 
+import dev.marut.flashsale.gate.GateReconciler;
+import dev.marut.flashsale.gate.StockGate;
 import dev.marut.flashsale.inventory.Inventory;
 import dev.marut.flashsale.inventory.InventoryRepository;
 import dev.marut.flashsale.reservation.ExpiryService;
@@ -9,6 +11,7 @@ import dev.marut.flashsale.reservation.Reservation;
 import dev.marut.flashsale.reservation.ReservationRepository;
 import dev.marut.flashsale.reservation.ReservationService;
 import dev.marut.flashsale.strategy.StrategyType;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -16,6 +19,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -36,6 +40,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 @SpringBootTest(properties = {
         "flashsale.expiry.enabled=false",       // expiry driven manually
+        "flashsale.gate-reconcile-interval-ms=3600000",  // reconcile driven manually
         "spring.datasource.hikari.maximum-pool-size=20"
 })
 class FlashSaleIntegrationTest {
@@ -44,10 +49,17 @@ class FlashSaleIntegrationTest {
     @ServiceConnection
     static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine");
 
+    @Container
+    @ServiceConnection(name = "redis")
+    static GenericContainer<?> redis = new GenericContainer<>("redis:7-alpine").withExposedPorts(6379);
+
     @Autowired ReservationService service;
     @Autowired ExpiryService expiry;
     @Autowired InventoryRepository inventory;
     @Autowired ReservationRepository reservations;
+    @Autowired StockGate gate;
+    @Autowired GateReconciler reconciler;
+    @Autowired MeterRegistry metrics;
 
     @BeforeEach
     void clean() { reservations.deleteAll(); inventory.deleteAll(); }
@@ -55,6 +67,7 @@ class FlashSaleIntegrationTest {
     private String newSku(int stock) {
         String sku = "SKU-" + UUID.randomUUID().toString().substring(0, 8);
         inventory.save(Inventory.create(sku, "Limited sneaker", stock));
+        gate.set(sku, stock);   // warm the Redis counter, as the create endpoint does
         return sku;
     }
 
@@ -107,6 +120,7 @@ class FlashSaleIntegrationTest {
                 outcomes.get(Outcome.CONTENTION).get(), available(sku), ms);
 
         assertThat(held).isLessThanOrEqualTo(stock);                          // never oversold
+        assertThat(gate.peek(sku)).as("Redis counter matches Postgres once quiet").isEqualTo(available(sku));
         assertThat(reservations.countBySkuAndStatus(sku, Reservation.Status.HELD)).isEqualTo(held);
         assertConserved(sku, stock);
         if (strategy != StrategyType.OPTIMISTIC) {
@@ -201,5 +215,90 @@ class FlashSaleIntegrationTest {
         pool.shutdown();
 
         assertConserved(sku, stock);
+    }
+
+    // ---------- Redis stock gate ----------
+
+    private double gateCount(String decision) {
+        return metrics.counter("flashsale.gate", "decision", decision).count();
+    }
+
+    /** 10 units, 100 buyers: exactly 90 are turned away by Redis and never reach Postgres. */
+    @Test
+    void gateTurnsAwaySoldOutBuyersBeforePostgres() throws Exception {
+        String sku = newSku(10);
+        double rejectedBefore = gateCount("rejected");
+
+        ExecutorService pool = Executors.newFixedThreadPool(16);
+        List<Future<HoldResult>> futures = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            String user = "gate-" + i;
+            futures.add(pool.submit(() -> service.hold(sku, user, 1, null)));
+        }
+        int held = 0;
+        for (Future<HoldResult> f : futures) if (f.get(30, TimeUnit.SECONDS).outcome() == Outcome.HELD) held++;
+        pool.shutdown();
+
+        assertThat(held).isEqualTo(10);
+        assertThat(gateCount("rejected") - rejectedBefore).isEqualTo(90.0);
+        assertThat(gate.peek(sku)).isZero();
+        assertConserved(sku, 10);
+    }
+
+    @Test
+    void gateReleasesWhenPostgresRefuses_andOnCancel() {
+        String sku = newSku(5);
+        UUID id = service.hold(sku, "frank", 2, null).reservation().getId();
+        assertThat(gate.peek(sku)).isEqualTo(3);
+
+        // Duplicate user: Redis lets them through, Postgres refuses, the unit goes back to Redis.
+        assertThat(service.hold(sku, "frank", 1, null).outcome()).isEqualTo(Outcome.ALREADY_RESERVED);
+        assertThat(gate.peek(sku)).isEqualTo(3);
+
+        service.cancel(id);
+        assertThat(gate.peek(sku)).isEqualTo(5).isEqualTo(available(sku));
+    }
+
+    @Test
+    void expiryReleasesToGate() {
+        String sku = newSku(2);
+        service.hold(sku, "gina", 2, null);
+        assertThat(gate.peek(sku)).isZero();
+
+        expiry.expireBatch(Instant.now().plus(Duration.ofHours(1)));
+
+        assertThat(gate.peek(sku)).isEqualTo(2).isEqualTo(available(sku));
+    }
+
+    /** Cold key (Redis restarted, or never warmed): fail open and let Postgres decide. */
+    @Test
+    void missingCounterFailsOpenToPostgres() {
+        String sku = "COLD-" + UUID.randomUUID().toString().substring(0, 8);
+        inventory.save(Inventory.create(sku, "Cold start", 1));   // no gate.set
+
+        assertThat(service.hold(sku, "hank", 1, null).outcome()).isEqualTo(Outcome.HELD);
+        assertThat(service.hold(sku, "ivy", 1, null).outcome()).isEqualTo(Outcome.SOLD_OUT);
+    }
+
+    /** Counter too low (lost release): undersell until the reconciler copies the truth from Postgres. */
+    @Test
+    void reconcilerHealsDrift() {
+        String sku = newSku(5);
+        gate.set(sku, 0);                                            // simulate drift
+        assertThat(service.hold(sku, "jack", 1, null).outcome()).isEqualTo(Outcome.SOLD_OUT);
+
+        reconciler.reconcile();
+
+        assertThat(gate.peek(sku)).isEqualTo(5);
+        assertThat(service.hold(sku, "jack", 1, null).outcome()).isEqualTo(Outcome.HELD);
+    }
+
+    /** With the gate switched off per request, behaviour is the slice-1 path: Postgres alone. */
+    @Test
+    void gateCanBeBypassedPerRequest() {
+        String sku = newSku(1);
+        assertThat(service.hold(sku, "kim", 1, null, StrategyType.ATOMIC, false).outcome()).isEqualTo(Outcome.HELD);
+        assertThat(gate.peek(sku)).isEqualTo(1);                     // untouched
+        assertThat(service.hold(sku, "lee", 1, null, StrategyType.ATOMIC, false).outcome()).isEqualTo(Outcome.SOLD_OUT);
     }
 }

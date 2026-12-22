@@ -1,0 +1,36 @@
+spring:
+  application:
+    name: flash-sale-engine
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/flashsale}
+    username: ${DB_USER:flashsale}
+    password: ${DB_PASSWORD:flashsale}
+    hikari:
+      maximum-pool-size: ${DB_POOL:20}   # pessimistic locking holds a connection per waiting buyer
+  jpa:
+    hibernate:
+      ddl-auto: validate                 # schema is owned by Flyway
+    open-in-view: false
+
+server:
+  port: ${PORT:19080}
+
+flashsale:
+  strategy: ${STOCK_STRATEGY:ATOMIC}     # ATOMIC | PESSIMISTIC | OPTIMISTIC
+  hold-duration: ${HOLD_DURATION:5m}     # how long a buyer has to pay
+  optimistic-max-attempts: 10
+  expiry:
+    enabled: true
+    poll-interval-ms: 1000
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        flashsale.hold.duration: true

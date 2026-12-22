@@ -18,7 +18,7 @@ $ErrorActionPreference = "Stop"
 $loadtest = (Resolve-Path "$PSScriptRoot").Path
 New-Item -ItemType Directory -Force -Path "$loadtest\results" | Out-Null
 
-$runs = if ($Compare) { @(@("ATOMIC","false"), @("ATOMIC","true")) }
+$runs = if ($Compare) { @(@("ATOMIC","false"), @("ATOMIC","true"), @("ATOMIC","true"), @("ATOMIC","false"), @("ATOMIC","false"), @("ATOMIC","true")) }
         else { @(@("ATOMIC",$Gate), @("PESSIMISTIC",$Gate), @("OPTIMISTIC",$Gate)) }
 
 $rows = @()
@@ -50,3 +50,4 @@ foreach ($run in $runs) {
 
 Write-Host "`n$Buyers buyers, $Vus concurrent, $Stock units" -ForegroundColor Green
 $rows | Format-Table -AutoSize
+

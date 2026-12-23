@@ -19,6 +19,9 @@ spring:
 
 server:
   port: ${PORT:19080}
+  tomcat:
+    max-keep-alive-requests: -1   # reuse client connections; don't close every 100 requests
+    keep-alive-timeout: 60s
 
 flashsale:
   strategy: ${STOCK_STRATEGY:ATOMIC}     # ATOMIC | PESSIMISTIC | OPTIMISTIC
@@ -29,6 +32,16 @@ flashsale:
   expiry:
     enabled: true
     poll-interval-ms: 1000
+  payment:                               # simulated provider: tune to exercise the saga's failure paths
+    decline-rate: ${PAYMENT_DECLINE_RATE:0.0}
+    timeout-rate: ${PAYMENT_TIMEOUT_RATE:0.0}
+    latency-ms: ${PAYMENT_LATENCY_MS:50}
+    pending-grace: 10s                   # recovery waits this long before re-asking the provider
+    recovery-enabled: true
+    recovery-interval-ms: 2000
+  outbox:
+    enabled: true
+    poll-interval-ms: 500
 
 management:
   endpoints:

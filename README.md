@@ -2,8 +2,8 @@
 
 Sell a fixed number of units to many buyers at once, **without ever overselling**. Java 21 / Spring Boot 3 / PostgreSQL.
 
-> Status: **slices 1–3 done**: reservation core, three stock-locking strategies, hold expiry, a Redis stock gate,
-> and a k6 flash-sale benchmark with Prometheus/Grafana. Next: payment saga.
+> Status: **complete (4/4 slices)**: reservation core, three stock-locking strategies, hold expiry, a Redis stock
+> gate, a k6 flash-sale benchmark with Prometheus/Grafana, and checkout as a payment saga with a transactional outbox.
 
 ## The problem
 
@@ -59,6 +59,35 @@ Without a gate, each of those still costs two Postgres queries and a pooled conn
 
 Switch it per request with `?gate=false`, or globally with `REDIS_GATE=false`.
 
+## Checkout saga
+
+Paying is a call to a third party, so it can't sit inside a database transaction. Holding row locks and a pooled
+connection open while a provider responds is how a slow payment API takes the whole database down with it.
+Checkout is therefore three local steps, with compensation when a later step fails:
+
+```
+ 1. tx   lock reservation → create order PAYMENT_PENDING (one per reservation) → outbox: OrderCreated
+ 2. ──   charge provider with the order's paymentRef            (idempotent: same ref never charges twice)
+ 3. tx   settle ──┬── SUCCEEDED + hold still HELD  → confirm hold, order PAID          → OrderPaid
+                  ├── SUCCEEDED + hold already ended → REFUND_REQUIRED → refund → REFUNDED → OrderRefunded
+                  ├── DECLINED                     → order FAILED, cancel hold (stock back) → OrderFailed
+                  └── UNKNOWN (timeout)            → stays PAYMENT_PENDING; recovery re-asks the provider
+```
+
+| Failure | What happens |
+|---|---|
+| Double-clicked "Pay" (10 concurrent checkouts) | One order (unique `reservation_id`), **one charge**, all ten callers get the same order |
+| Provider times out | Order stays `PAYMENT_PENDING`; recovery re-sends the **same paymentRef** every 2 s, so the provider returns the first outcome instead of charging again |
+| Process crashes between steps 1 and 3 | Same as a timeout: recovery finishes it |
+| Payment declined | Compensation: the hold is cancelled and the unit goes back on sale (Postgres and the Redis gate) |
+| Charged, but the hold expired meanwhile | The unit was already resold, so **refund**; never confirm a hold that has ended |
+| Duplicate or late provider answers | `settle` only acts on a `PAYMENT_PENDING` order (row lock and status guard) |
+
+Order events (`OrderCreated`, `OrderPaid`, `OrderFailed`, `OrderRefundRequired`, `OrderRefunded`) are written to an
+**outbox table in the same transaction** as the order change, then relayed with `SKIP LOCKED` (at-least-once; logged
+here, Kafka in production). The payment provider is simulated: `PAYMENT_DECLINE_RATE`, `PAYMENT_TIMEOUT_RATE` and
+`PAYMENT_LATENCY_MS` exercise every path.
+
 ## Correctness, layer by layer
 
 | Guarantee | Enforced by |
@@ -82,6 +111,9 @@ POST /api/v1/reservations[?strategy=…&gate=…] {"sku","userId","quantity"}   
 GET  /api/v1/reservations/{id}
 POST /api/v1/reservations/{id}/confirm      409 if expired or not HELD
 POST /api/v1/reservations/{id}/cancel
+POST /api/v1/reservations/{id}/checkout     200 PAID · 202 PAYMENT_PENDING (poll) · 402 FAILED   (idempotent)
+GET  /api/v1/orders/{id}
+GET  /api/v1/orders/{id}/events             the order's outbox history
 ```
 
 ## Run locally
@@ -127,10 +159,14 @@ comparison table across the three strategies. Results go in [`loadtest/RESULTS.m
 - **Gate:** with 10 units and 100 buyers, exactly 90 are rejected by Redis without reaching Postgres; the Redis counter equals
   Postgres `available` after every concurrency test; units return to Redis when Postgres refuses a buyer, on cancel and
   on expiry; a missing counter fails open; the reconciler heals drift; the gate can be bypassed per request.
+- **Saga:** happy path; a decline releases the hold; a lost response is settled by recovery without re-charging;
+  a lost decline is compensated; **charged after the hold expired leads to a refund and the unit is not sold twice**;
+  checkout is idempotent; 10 concurrent checkouts of one hold produce one order and one charge; ended holds can't
+  be checked out; the outbox relay publishes every event exactly once.
 
 ## Roadmap
 
 - [x] **Slice 1**: reservation core, 3 locking strategies, idempotency, per-user limit, expiry, concurrency tests
 - [x] **Slice 2**: Redis stock gate (Lua check-and-decrement), fail-open, release on refusal/cancel/expiry, reconciler
 - [x] **Slice 3**: k6 flash-sale benchmark comparing strategies, with an oversell check from the DB; Prometheus/Grafana dashboard
-- [ ] **Slice 4**: payment saga (hold → pay → confirm, with a compensating cancel) and an outbox for order events
+- [x] **Slice 4**: checkout saga (payment outside transactions, compensation, refunds, recovery) and transactional outbox

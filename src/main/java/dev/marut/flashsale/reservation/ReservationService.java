@@ -159,6 +159,25 @@ public class ReservationService {
         });
     }
 
+    /**
+     * Saga compensation: release a hold if it is still HELD. Joins the caller's transaction, so the
+     * cancellation commits together with the order's FAILED status. Returns false if the hold had
+     * already ended (expired or cancelled), so there is nothing to compensate.
+     */
+    public boolean cancelIfHeld(UUID id) {
+        Boolean cancelled = tx.execute(status -> {
+            Reservation r = reservations.lockById(id)
+                    .orElseThrow(() -> new NotFoundException("Unknown reservation: " + id));
+            if (r.getStatus() != Reservation.Status.HELD) return false;
+            r.cancel(Instant.now());
+            inventory.restore(r.getSku(), r.getQuantity());
+            gate.releaseAfterCommit(r.getSku(), r.getQuantity());
+            metrics.counter("flashsale.cancelled").increment();
+            return true;
+        });
+        return Boolean.TRUE.equals(cancelled);
+    }
+
     public Reservation get(UUID id) {
         return reservations.findById(id).orElseThrow(() -> new NotFoundException("Unknown reservation: " + id));
     }

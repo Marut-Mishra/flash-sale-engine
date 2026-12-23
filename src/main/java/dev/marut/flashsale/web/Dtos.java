@@ -15,11 +15,12 @@ public final class Dtos {
 
     public record CreateInventory(@NotBlank @Size(max = 64) String sku,
                                   @NotBlank @Size(max = 200) String name,
-                                  @Min(0) @Max(10_000_000) int total) { }
+                                  @Min(0) @Max(10_000_000) int total,
+                                  @Min(0) Long pricePaise) { }
 
-    public record InventoryView(String sku, String name, int total, int available) {
+    public record InventoryView(String sku, String name, int total, int available, long pricePaise) {
         static InventoryView of(Inventory i) {
-            return new InventoryView(i.getSku(), i.getName(), i.getTotal(), i.getAvailable());
+            return new InventoryView(i.getSku(), i.getName(), i.getTotal(), i.getAvailable(), i.getPricePaise());
         }
     }
 

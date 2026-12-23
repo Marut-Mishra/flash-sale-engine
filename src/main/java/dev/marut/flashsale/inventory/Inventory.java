@@ -21,6 +21,9 @@ public class Inventory {
     private int available;
 
     /** Optimistic-lock token. The native UPDATEs in InventoryRepository bump it too. */
+    @Column(name = "price_paise", nullable = false)
+    private long pricePaise;
+
     @Version
     private long version;
 
@@ -29,8 +32,15 @@ public class Inventory {
 
     protected Inventory() { }
 
+    public static final long DEFAULT_PRICE_PAISE = 999_900;   // ₹9,999.00
+
     public static Inventory create(String sku, String name, int total) {
+        return create(sku, name, total, DEFAULT_PRICE_PAISE);
+    }
+
+    public static Inventory create(String sku, String name, int total, long pricePaise) {
         Inventory i = new Inventory();
+        i.pricePaise = pricePaise;
         i.sku = sku;
         i.name = name;
         i.total = total;
@@ -52,4 +62,5 @@ public class Inventory {
     public int getTotal() { return total; }
     public int getAvailable() { return available; }
     public long getVersion() { return version; }
+    public long getPricePaise() { return pricePaise; }
 }

@@ -30,7 +30,8 @@ public class InventoryController {
     @ResponseStatus(HttpStatus.CREATED)
     public Dtos.InventoryView create(@Valid @RequestBody Dtos.CreateInventory req) {
         if (inventory.existsById(req.sku())) throw new IllegalStateException("SKU already exists: " + req.sku());
-        Inventory saved = inventory.save(Inventory.create(req.sku(), req.name(), req.total()));
+        Inventory saved = inventory.save(Inventory.create(req.sku(), req.name(), req.total(),
+                req.pricePaise() != null ? req.pricePaise() : Inventory.DEFAULT_PRICE_PAISE));
         gate.set(saved.getSku(), saved.getAvailable());   // warm the Redis counter before the sale opens
         return Dtos.InventoryView.of(saved);
     }
